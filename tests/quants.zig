@@ -169,8 +169,9 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
     const rng = prng.random();
     // [k, n]: 4100 rows keeps 8 weight rows a simdgroup at one activation row and is ragged against every packing;
     // 2048 weights is 64 units of 32 (the column-major walk at 1-2 rows), 1280 a ragged 40; 1024 x 4100 takes the
-    // grouped walk on M5 (4-8 rows) with 4 weight rows a simdgroup, ragged.
-    const shapes = [_][2]usize{ .{ 512, 4100 }, .{ 2048, 37 }, .{ 1280, 600 }, .{ 1024, 4100 } };
+    // grouped walk on M5 (3-8 rows) with 4 weight rows a simdgroup at 4-8, ragged, and 1024 x 32805 (3 rows only)
+    // with 2.
+    const shapes = [_][2]usize{ .{ 512, 4100 }, .{ 2048, 37 }, .{ 1280, 600 }, .{ 1024, 4100 }, .{ 1024, 32805 } };
     inline for (all_types) |ty| {
         for (shapes) |shape| {
             const k = shape[0];
@@ -180,6 +181,10 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
             const ref = try gpa.alloc(f32, k * n);
             defer gpa.free(ref);
             try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            if (n > 4100) {
+                try checkMatvec(g, ty, k, n, 3, w, 0, ref, rng);
+                continue;
+            }
             for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m| try checkMatvec(g, ty, k, n, m, w, 0, ref, rng);
             const up = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
             defer up.deinit();
@@ -227,7 +232,7 @@ test "lane-order activations give the matvec its row-order sums exactly: 32-weig
     var prng = std.Random.DefaultPrng.init(11);
     const rng = prng.random();
     // [k, n]: 8192 x 260 is hc_*_down_inject's, split-K on M5 like 2048 x 37; 1024 x 4100 takes the column walk at
-    // 1-2 rows, the striped one at 3 and the grouped one at 4-8.
+    // 1-2 rows and the grouped one at 3-8.
     const shapes = [_][2]usize{ .{ 8192, 260 }, .{ 2048, 37 }, .{ 1024, 4100 } };
     var ran: usize = 0;
     inline for (all_types) |ty| {
