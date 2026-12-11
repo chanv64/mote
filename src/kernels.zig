@@ -164,10 +164,11 @@ pub const Kernels = struct {
         const split_m = !dyn and o.picks == 0 and (if (coal_k) o.m > 4 else if (unit == 32) o.m > 2 else o.m > 1);
         // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
-        // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
-        // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
-        const cols_want: usize = if (!coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
+        // The column-major walk: 32-weight units, loading activations into registers once for all of a simdgroup's
+        // rows (1: >= 32 units/row, few activation rows; 2: 16 units/row with 2 rows in parallel per simdgroup, e.g.
+        // ffn_down_exps; 3: >= 32 units/row, a verify step's 4 or more activation rows, two at a time, on M5).
+        const cols_want: usize = if (!coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else if (nax and !coal_k and unit == 32 and rows >= 4 and o.picks == 0 and !o.pair and o.k / 32 >= SIMD_WIDTH) 3 else 0;
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
         // ssm_beta_alpha [2048, 64]) starve cores with 1 simdgroup/row: split K across KSG simdgroups in a threadgroup.
         const n = o.n << @intFromBool(o.pair);
@@ -178,13 +179,18 @@ pub const Kernels = struct {
         }
         // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
-        // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
-        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        // (80 cores), RPT = 1 on the striped and 1-2 row column walks maximizes simdgroups in flight and avoids
+        // register pressure (2 activation rows: 25% faster than RPT = 2); the grouped walk wants 4 rows to reuse
+        // the activations it holds, as long as that leaves 1024 simdgroups.
+        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 3) 4 else if (cols_want == 1) (if (nax) 1 else 2) else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        if (cols_want == 3) {
+            while (rpt > 1 and n / rpt < 1024) rpt /= 2;
+        }
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
         rpt = @max(rpt, least);
-        const cols: usize = if (ksg == 1 and (cols_want == 1 or rpt >= 2)) cols_want else 0;
+        const cols: usize = if (ksg == 1 and (cols_want != 2 or rpt >= 2)) cols_want else 0;
         const sgs: usize = if (ksg > 1) ksg else if (o.picks > 0) (if (nax) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD) else if (coal_k) (if (rows <= 2) 4 else 2) else SIMDGROUPS;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);

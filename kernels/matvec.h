@@ -11,7 +11,9 @@
 // A simdgroup's 32 threads run in lockstep, so a loop costs every thread the longest trip count: the RPT rows are
 // striped as ONE run of RPT * units items. COLS (32-weight units, a row of at least 32 of them, few activation
 // rows) walks a row's units lane-major instead: a lane loads its unit's activations into registers once for all RPT
-// rows.
+// rows (1), two activation rows at a time for more of them (3).
+// Every walk gives lane l units l, l + 32, ... in order and sums each one's products the same way, so an output
+// is the same float whatever walk, RPT or number of activation rows computed it.
 #ifndef XS
 #define XS K
 #endif
@@ -55,6 +57,33 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
         for (uint m = 0; m < MV_ROWS; m++) sum[r][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
     }
 }
+#elif COLS == 3
+// A verify step's 4 to 8 activation rows: too many to hold a unit's of every row in registers, and reloading each
+// row's for every weight row instead, a lane's 128 bytes from 32 cache lines a load, makes the walk bound by the
+// cache rather than memory. A lane holds MV_GROUP rows' activations of its unit for the RPT weight rows, decoding
+// each weight unit once a group.
+#define MV_GROUP 2
+#define MV_GROUP_AT(G, M0) { \
+        float4 xr[(G) * (UNIT / 4)]; \
+        for (uint m = 0; m < (G); m++) { \
+            const device float *xm = mv_x + ((M0) + m) * XS + u * UNIT; \
+            for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)(xm + 4 * i); \
+        } \
+        for (uint r = 0; r < RPT; r++) { \
+            if (MV_ROW(r) >= N) break; \
+            GgDotRegs<(G), UNIT / 4> o = {xr, {0}}; \
+            DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o); \
+            for (uint m = 0; m < (G); m++) sum[r][(M0) + m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w; \
+        } \
+    }
+for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
+    for (uint m0 = 0; m0 + MV_GROUP <= MV_ROWS; m0 += MV_GROUP) MV_GROUP_AT(MV_GROUP, m0)
+#if MV_ROWS % MV_GROUP
+    MV_GROUP_AT(MV_ROWS % MV_GROUP, MV_ROWS - MV_ROWS % MV_GROUP)
+#endif
+}
+#undef MV_GROUP_AT
+#undef MV_GROUP
 #elif COLS == 2
 {
     const uint half_sg = lid >> 4;

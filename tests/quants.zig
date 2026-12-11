@@ -168,8 +168,9 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
     var prng = std.Random.DefaultPrng.init(7);
     const rng = prng.random();
     // [k, n]: 4100 rows keeps 8 weight rows a simdgroup at one activation row and is ragged against every packing;
-    // 2048 weights is 64 units of 32 (the column-major walk at 1-2 rows), 1280 a ragged 40.
-    const shapes = [_][2]usize{ .{ 512, 4100 }, .{ 2048, 37 }, .{ 1280, 600 } };
+    // 2048 weights is 64 units of 32 (the column-major walk at 1-2 rows), 1280 a ragged 40; 1024 x 4100 takes the
+    // grouped walk on M5 (4-8 rows) with 4 weight rows a simdgroup, ragged.
+    const shapes = [_][2]usize{ .{ 512, 4100 }, .{ 2048, 37 }, .{ 1280, 600 }, .{ 1024, 4100 } };
     inline for (all_types) |ty| {
         for (shapes) |shape| {
             const k = shape[0];
