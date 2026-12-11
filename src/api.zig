@@ -74,7 +74,7 @@ pub const Server = struct {
         const stream = boolean(field(root, "stream")) orelse false;
         const include_usage = boolean(field(field(root, "stream_options") orelse .null, "include_usage")) orelse false;
         const effort = effortOf(root);
-        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| @intFromFloat(@max(0, n)) else std.math.maxInt(usize);
+        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| count(n, std.math.maxInt(usize)) else std.math.maxInt(usize);
         const top_logprobs: ?usize = if (boolean(field(root, "logprobs")) orelse false)
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
@@ -118,9 +118,9 @@ pub const Server = struct {
 
         var run = try self.start(ids.items, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
-            .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
+            .top_k = if (number(field(root, "top_k"))) |k| count(k, std.math.maxInt(usize)) else self.top_k,
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
-            .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
+            .rng = .init(if (number(field(root, "seed"))) |seed| count(@abs(seed), std.math.maxInt(u64)) else os.nowNs() % (1 << 52)),
         }, conn) orelse return;
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
         while (run.made < limit) {
@@ -403,6 +403,21 @@ pub fn string(v: ?Value) ?[]const u8 {
 fn boolean(v: ?Value) ?bool {
     const x = v orelse return null;
     return if (x == .bool) x.bool else null;
+}
+
+/// A request's count: what a client sends need not fit an integer. Negative and NaN are 0, the rest no more than `max`.
+fn count(n: f64, max: u64) u64 {
+    if (!(n > 0)) return 0;
+    return if (n >= @as(f64, @floatFromInt(max))) max else @intFromFloat(n);
+}
+
+test count {
+    try std.testing.expectEqual(@as(u64, 0), count(-3, 100));
+    try std.testing.expectEqual(@as(u64, 0), count(std.math.nan(f64), 100));
+    try std.testing.expectEqual(@as(u64, 7), count(7.9, 100));
+    try std.testing.expectEqual(@as(u64, 100), count(1e300, 100));
+    try std.testing.expectEqual(std.math.maxInt(u64), count(std.math.inf(f64), std.math.maxInt(u64)));
+    try std.testing.expectEqual(std.math.maxInt(u64), count(1.8446744073709552e19, std.math.maxInt(u64)));
 }
 
 pub fn number(v: ?Value) ?f64 {
