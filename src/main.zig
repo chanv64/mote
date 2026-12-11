@@ -326,7 +326,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
         if (left <= printed) for (0..n) |m| {
             if (drafts) {
                 if (m != n - 1 or left == n) continue;
-                _ = try md.draft(&st, ids.items[at + n], 0);
+                _ = try md.draft(&st, ids.items[at + n], 0, false);
             }
             var cands: [5]model.Cand = undefined;
             const lse = md.top(if (drafts) 0 else m, &cands);

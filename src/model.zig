@@ -49,6 +49,10 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0 };
 pub const slots = 6;
 /// The copies a machine holds when its memory is small.
 const few_slots = 4;
+/// The output head's rows a draft scores while a reply keeps to them: the lower ids, which hold the common tokens of
+/// English and code (99-100% of a reply's tokens), at 40% of the head's reads. A reply in a script whose tokens lie
+/// further on (Chinese, ...) drafts over the whole vocabulary (state.zig).
+pub const lean_vocab = 98304;
 /// The most threadgroups sharing a KV head's keys in `attn_decode`.
 const attn_splits_max = 64;
 /// `qsa_score`: simdgroups of a threadgroup, and blocks a simdgroup scores in turn (a threadgroup takes 32 of them).
@@ -430,10 +434,13 @@ const Program = enum(usize) {
     /// A chunk of at most `small_chunk_rows`: the same forward, its expert banks in tiles of fewer rows and its
     /// linears straight off the weights' blocks.
     chunk_small,
+    /// `draft` and `chain` with logits over the output head's first `Model.lean` rows only.
+    draft_lean,
+    chain_lean,
     /// Below `slots`: the trunk's forward of one row more than that.
     _,
 
-    const count = slots + 5;
+    const count = slots + 7;
 
     fn of(n: usize, live: usize) Program {
         return if (n <= live) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
@@ -441,7 +448,7 @@ const Program = enum(usize) {
 
     fn rows(p: Program, chunk_rows: usize) usize {
         return switch (p) {
-            .draft, .chain => 1,
+            .draft, .chain, .draft_lean, .chain_lean => 1,
             .few => max_rows,
             .chunk, .chunk_small => chunk_rows,
             _ => @intFromEnum(p) + 1,
@@ -451,6 +458,15 @@ const Program = enum(usize) {
     /// Slots of the recurrent state its kernels leave: the chunk family knows the first only.
     fn states(p: Program, live: usize) usize {
         return if (p == .chunk or p == .chunk_small) 1 else live;
+    }
+
+    /// The MTP head's: a draft's first step or a later one.
+    fn isHead(p: Program) bool {
+        return p == .draft or p == .chain or p.lean();
+    }
+
+    fn lean(p: Program) bool {
+        return p == .draft_lean or p == .chain_lean;
     }
 };
 
@@ -556,6 +572,8 @@ pub const Model = struct {
     cores: usize,
     /// Copies of the recurrent state a conversation holds on this machine, at most `slots`.
     slots: usize,
+    /// The output head's rows a lean draft scores: `lean_vocab`, or the whole vocabulary if it is no larger.
+    lean: usize,
     /// Where `stageNgrams` keeps the table rows it reads.
     ngram_rows: []u64,
     /// MOTE_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
@@ -600,6 +618,7 @@ pub const Model = struct {
             .nax = dev.matrixUnits(),
             .cores = dev.cores(),
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
+            .lean = @min(lean_vocab, hp.vocab),
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
@@ -811,6 +830,8 @@ pub const Model = struct {
         quant: ?Quantized = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
+        /// The output head's rows a readout scores: its first ones.
+        vocab: usize,
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
@@ -1272,8 +1293,11 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.hcRead(norm, down, up, add_y);
-            try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), s.x, s.logits, .{});
-            try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+            var out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            std.debug.assert(b.vocab <= hp.vocab);
+            out.rows = b.vocab;
+            try b.linear(out, s.x, s.logits, .{});
+            try b.kernel("logit_stats", &.{ mac("VOCAB", b.vocab), mac("CHUNK", chunk) }, .{ ((b.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
         }
 
         /// The MTP head (its block is the prefix, its control block the builder's). A row is the token at a
@@ -1357,7 +1381,8 @@ pub const Model = struct {
     pub fn warm(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
-            if ((p == .draft or p == .chain) and !md.hp.mtp) continue;
+            if (p.isHead() and !md.hp.mtp) continue;
+            if (p.lean() and md.lean == md.hp.vocab) continue;
             _ = try md.program(p);
         }
     }
@@ -1368,14 +1393,14 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const tile: usize = if (metal.is_cuda and which == .chunk_small) kernels.MOE_CUDA_SMALL_TILE_ROWS else if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
-        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
+        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small, .vocab = if (which.lean()) md.lean else hp.vocab };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
-        if (which == .draft or which == .chain) {
+        if (which.isHead()) {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
-            try b.head(true, if (which == .draft) sl(2, .hist, last) else fx(2, s.h));
+            try b.head(true, if (which == .draft or which == .draft_lean) sl(2, .hist, last) else fx(2, s.h));
             markWaits(b.steps.items);
             md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
             return md.programs[@intFromEnum(which)].?;
@@ -1489,8 +1514,9 @@ pub const Model = struct {
     }
 
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head
-    /// has drafted since the last forward (it has run each of those, in order).
-    pub fn draft(md: *Model, st: *const State, token: u32, ahead: usize) !u32 {
+    /// has drafted since the last forward (it has run each of those, in order): `lean`, of the output head's first
+    /// `md.lean` rows only.
+    pub fn draft(md: *Model, st: *const State, token: u32, ahead: usize, lean: bool) !u32 {
         const c = md.hp.compress;
         // The place in the head's history of the token before `token`.
         const at = st.ids.items.len - 1 + ahead;
@@ -1510,9 +1536,10 @@ pub const Model = struct {
             md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
         }
         md.publishCtl(md.head_ctl, 1);
-        try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
+        const which: Program = if (ahead == 0) (if (lean) .draft_lean else .draft) else if (lean) .chain_lean else .chain;
+        try md.run(which, st, at, 1, false);
         var best: [1]Cand = undefined;
-        _ = md.top(0, &best);
+        _ = md.topOf(0, if (lean) md.lean else md.hp.vocab, &best);
         return best[0].id;
     }
 
@@ -1601,8 +1628,9 @@ pub const Model = struct {
         }
         // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
         const out_rows: usize = if (which == .chunk or which == .chunk_small) @intFromBool(logits) else n;
-        md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
-        md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
+        const vocab = if (which.lean()) md.lean else hp.vocab;
+        md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((vocab + chunk - 1) / chunk) * 4);
+        md.dev.fetch(md.scratch.logits, 0, out_rows * vocab * 4);
         cmds.commit();
         if (first) |f| try f.wait();
         try cmds.wait();
@@ -1718,7 +1746,11 @@ pub const Model = struct {
     /// The `out.len` largest logits of row `m` of the last forward, best first (the lower id on a tie), and the
     /// row's log-sum-exp: a candidate's log-probability is its logit minus that.
     pub fn top(md: *const Model, m: usize, out: []Cand) f32 {
-        const vocab = md.hp.vocab;
+        return md.topOf(m, md.hp.vocab, out);
+    }
+
+    /// `top` of a forward whose rows have logits for the first `vocab` tokens only.
+    fn topOf(md: *const Model, m: usize, vocab: usize, out: []Cand) f32 {
         const chunks = (vocab + chunk - 1) / chunk;
         const stats = md.scratch.stats.as([2]f32)[m * chunks ..][0..chunks];
         const logits = md.scratch.logits.as(f32)[m * vocab ..][0..vocab];

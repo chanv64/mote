@@ -27,6 +27,9 @@ const copy_window = 8192;
 /// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
 const copy_far = 32;
 const copy_buckets = 4;
+/// Tokens a reply runs within the lean drafts' rows of the output head (model.lean_vocab) before its drafts are lean
+/// again: one past them is a reply in a script further on, which the lean drafts cannot guess.
+const lean_quiet = 16;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -52,6 +55,8 @@ pub const Slot = struct {
     copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
     copying: bool = false,
     bucket: usize = 0,
+    /// Tokens taken since the last past the lean drafts' rows.
+    inside: usize = lean_quiet,
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
     runs: usize = 0,
     made: usize = 0,
@@ -90,6 +95,7 @@ pub const Slot = struct {
     /// then comes as drafted has been run, the state after it in the slot after.
     pub fn next(self: *Slot, md: *model.Model, token: u32) !void {
         const st = &self.st;
+        self.inside = if (token < md.lean) self.inside +| 1 else 0;
         if (self.row < self.drafted) {
             const came = self.drafts[self.row] == token;
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
@@ -120,7 +126,7 @@ pub const Slot = struct {
         if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
-        } else for (1..n) |i| ids[i] = try md.draft(st, ids[i - 1], i - 1);
+        } else for (1..n) |i| ids[i] = try md.draft(st, ids[i - 1], i - 1, self.inside >= lean_quiet);
         try md.forward(st, ids[0..n], 0, true);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
