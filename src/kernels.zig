@@ -76,6 +76,8 @@ pub const Mat = struct {
     pair: bool = false,
     /// `.conv`: its shape. Buffers 3 the conv's weights, 4 its state, 5 the control block.
     conv: ?Conv = null,
+    /// Buffer 1 holds the activations in lane order (kernels/hc.metal LANE), rows of a multiple of 32 units.
+    lane: bool = false,
     /// CUDA: buffer 1 holds the activations as `quantX` made them, for the integer kernel (`dp4a`), not as floats.
     quantized: bool = false,
 };
@@ -215,6 +217,10 @@ pub const Kernels = struct {
             });
         }
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
+        if (o.lane) {
+            std.debug.assert(self.takesLane(o) and !split_m and !coal_k);
+            try macros.append(self.gpa, .{ .name = "MV_LANE", .value = 1 });
+        }
         if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         const p = try self.get("matvec", macros.items);
         const gy: usize = if (ksg > 1) n else (n + rpt * sgs - 1) / (rpt * sgs);
@@ -249,6 +255,13 @@ pub const Kernels = struct {
         const grid = dp4aGrid(o.ty) orelse return false;
         const slices = o.k / 32;
         return o.k % 32 == 0 and (slices >= 32 or std.math.isPowerOfTwo(slices)) and grid <= 47 * 1024;
+    }
+
+    /// Whether `matvec` can read `o`'s activations in lane order (`Mat.lane`): on M5, a plain weight of 32-weight units
+    /// (wider ones are walked whole) whose rows are a multiple of 32 units.
+    pub fn takesLane(self: *Kernels, o: Mat) bool {
+        return !metal.is_cuda and self.dev.matrixUnits() and self.dev.dynamicCaching() and o.picks == 0 and !o.pair and
+            o.conv == null and unitElems(o.ty) == 32 and o.k % (32 * SIMD_WIDTH) == 0;
     }
 
     /// The activation rows `o` multiplies, which `quantX` quantizes.

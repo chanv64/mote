@@ -37,6 +37,17 @@ struct GgDot {
     }
 };
 
+// GgDot over activations stored in lane order (kernels/hc.metal LANE): `x` is the unit's block of 32 units plus
+// its lane's float4, whose float4 i sits 32 float4s after float4 i - 1.
+template <uint ROWS, uint STRIDE>
+struct GgDotLane {
+    const device float *x;
+    float4 acc[ROWS];
+    void emit(uint i, float4 v) {
+        for (uint m = 0; m < ROWS; m++) acc[m] += v * *(const device float4 *)(x + m * STRIDE + 128 * i);
+    }
+};
+
 // One unit against M activation rows already in registers (`x`: the unit's G groups of 4 values, row after row):
 // the column-major matvec loads a unit's activations once and reuses them for every weight row it decodes.
 template <uint ROWS, uint GROUPS>

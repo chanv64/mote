@@ -5,6 +5,9 @@
 //   MV_X       its activations (const device float *), rows XS floats apart (default K)
 //   MV_ROW(j)  the weight row of the j-th of a simdgroup's RPT rows (default: consecutive)
 //   MV_WEIGHT(j)  the weight that row is of (default: MV_W)
+//   MV_LANE    the activations are in lane order (kernels/hc.metal LANE): in each block of 32 units, float4 i of
+//              unit q at float4 i * 32 + q, so a simdgroup's lanes, each on its own unit, load 512 contiguous bytes
+//              instead of 16 bytes from each of 32 cache lines. Rows of a multiple of 32 units.
 // and gets `lid`, `mv_first` (the simdgroup's index times RPT) and `sum[RPT][MV_ROWS]`, the dot products.
 // Ported from mlx-serve (src/sdk/quant/gguf/metal/kernels/matvec_body.metal, matvec_cols.metal).
 //
@@ -26,6 +29,15 @@
 #ifndef KSG
 #define KSG 1
 #endif
+#ifdef MV_LANE
+#define MV_XAT(row, u, i) ((row) + ((u) & ~31u) * UNIT + 128 * (i) + 4 * ((u) & 31))
+#define MV_DOT GgDotLane<MV_ROWS, XS>
+#define MV_DOT_AT(u) (mv_x + ((u) & ~31u) * UNIT + 4 * ((u) & 31))
+#else
+#define MV_XAT(row, u, i) ((row) + (u) * UNIT + 4 * (i))
+#define MV_DOT GgDot<float, MV_ROWS, XS>
+#define MV_DOT_AT(u) (mv_x + (u) * UNIT)
+#endif
 const uint lid = thread_index_in_simdgroup;
 #if KSG > 1
 const uint mv_first = threadgroup_position_in_grid.y;
@@ -39,7 +51,7 @@ float sum[RPT][MV_ROWS] = {{0}};
 #if KSG > 1
 for (uint u = simdgroup_index_in_threadgroup * threads_per_simdgroup + lid; u < mv_units; u += KSG * threads_per_simdgroup) {
     if (MV_ROW(0) >= N) break;
-    GgDot<float, MV_ROWS, XS> o = {mv_x + u * UNIT, {0}};
+    MV_DOT o = {MV_DOT_AT(u), {0}};
     DEQ_AT(MV_WEIGHT(0), MV_ROW(0), u / UPB, u % UPB, o);
     for (uint m = 0; m < MV_ROWS; m++) sum[0][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
 }
@@ -47,8 +59,7 @@ for (uint u = simdgroup_index_in_threadgroup * threads_per_simdgroup + lid; u < 
 for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
     float4 xr[MV_ROWS * (UNIT / 4)];
     for (uint m = 0; m < MV_ROWS; m++) {
-        const device float *xm = mv_x + m * XS + u * UNIT;
-        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)(xm + 4 * i);
+        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)MV_XAT(mv_x + m * XS, u, i);
     }
     for (uint r = 0; r < RPT; r++) {
         if (MV_ROW(r) >= N) break;
@@ -66,8 +77,7 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
 #define MV_GROUP_AT(G, M0) { \
         float4 xr[(G) * (UNIT / 4)]; \
         for (uint m = 0; m < (G); m++) { \
-            const device float *xm = mv_x + ((M0) + m) * XS + u * UNIT; \
-            for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)(xm + 4 * i); \
+            for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)MV_XAT(mv_x + ((M0) + m) * XS, u, i); \
         } \
         for (uint r = 0; r < RPT; r++) { \
             if (MV_ROW(r) >= N) break; \
@@ -85,6 +95,9 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
 #undef MV_GROUP_AT
 #undef MV_GROUP
 #elif COLS == 2
+#ifdef MV_LANE
+#error "lane-order activations need rows of a multiple of 32 units"
+#endif
 {
     const uint half_sg = lid >> 4;
     const uint u = lid & 15;
@@ -103,7 +116,7 @@ for (uint i = lid; i < RPT * mv_units; i += threads_per_simdgroup) {
     const uint r = i / mv_units;
     const uint u = i % mv_units;
     if (MV_ROW(r) >= N) break;
-    GgDot<float, MV_ROWS, XS> o = {mv_x + u * UNIT, {0}};
+    MV_DOT o = {MV_DOT_AT(u), {0}};
     DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
     for (uint m = 0; m < MV_ROWS; m++) sum[r][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
 }

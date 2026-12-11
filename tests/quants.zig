@@ -191,6 +191,62 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
     }
 }
 
+/// The matvec over the same activations in lane order (kernels/hc.metal LANE) gives exactly its row-order sums.
+fn checkLane(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: metal.Buffer, rng: std.Random) !void {
+    const x = try g.dev.buffer(m * k * 4);
+    defer x.deinit();
+    const xl = try g.dev.buffer(m * k * 4);
+    defer xl.deinit();
+    const xv = x.as(f32)[0 .. m * k];
+    for (xv) |*v| v.* = rng.float(f32) - 0.5;
+    // A row's float4 f, float4 f % 8 of unit f / 8, at float4 f % 8 * 32 + f / 8 % 32 of its block of 32 units.
+    for (0..m) |mi| for (0..k / 4) |f| {
+        const at = (f & ~@as(usize, 255)) + (f & 7) * 32 + ((f >> 3) & 31);
+        @memcpy(xl.as(f32)[mi * k + 4 * at ..][0..4], xv[mi * k + 4 * f ..][0..4]);
+    };
+    const o = try g.dev.buffer(m * n * 4);
+    defer o.deinit();
+    const ol = try g.dev.buffer(m * n * 4);
+    defer ol.deinit();
+    const mat: kernels.Mat = .{ .ty = ty, .k = k, .n = n, .m = m };
+    try g.run(try g.ks.matvec(mat), &.{ w, x, o }, &.{ 0, 0, 0 });
+    var lane = mat;
+    lane.lane = true;
+    try g.run(try g.ks.matvec(lane), &.{ w, xl, ol }, &.{ 0, 0, 0 });
+    std.testing.expectEqualSlices(u32, o.as(u32)[0 .. m * n], ol.as(u32)[0 .. m * n]) catch |err| {
+        std.debug.print("{s} lane k={d} n={d} m={d}\n", .{ @tagName(ty), k, n, m });
+        return err;
+    };
+}
+
+test "lane-order activations give the matvec its row-order sums exactly: 32-weight types, split-K, column and grouped walks" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rng = prng.random();
+    // [k, n]: 8192 x 260 is hc_*_down_inject's, split-K on M5 like 2048 x 37; 1024 x 4100 takes the column walk at
+    // 1-2 rows, the striped one at 3 and the grouped one at 4-8.
+    const shapes = [_][2]usize{ .{ 8192, 260 }, .{ 2048, 37 }, .{ 1024, 4100 } };
+    var ran: usize = 0;
+    inline for (all_types) |ty| {
+        for (shapes) |shape| {
+            const k = shape[0];
+            const n = shape[1];
+            if (!g.ks.takesLane(.{ .ty = ty, .k = k, .n = n })) continue;
+            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            const ref = try gpa.alloc(f32, k * n);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m| try checkLane(g, ty, k, n, m, w, rng);
+            ran += 1;
+        }
+    }
+    if (ran == 0) return error.SkipZigTest;
+}
+
 test "qgemm equals a CPU dot product: every type, ragged rows and outputs, each activation" {
     const pool = metal.Pool.open();
     defer pool.close();

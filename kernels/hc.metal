@@ -4,7 +4,11 @@
 // Vectorized in float4/half4, keeping each thread's updated stream elements in registers so `h` is never read twice.
 // MOE (the row family's MoE block, PICKS experts a row): y is summed here as kernels/moe_sum.metal does, from the
 // expert outputs at `y`, the shared expert's and its gate.
-// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS.
+// LANE (NORM, not HALF): hn again at `hnl`, in lane order for the matvec that reads it (kernels/matvec.h MV_LANE):
+// in each block of 1024 floats of a row (HC * DIM a multiple of 1024), float4 i of 32-weight unit q at float4
+// i * 32 + q. hc_*_down_inject's split-K walk loads all HC * DIM values of a row in every threadgroup, and in row
+// order each of a simdgroup's loads gets 16 bytes from each of 32 cache lines.
+// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS, LANE.
 #include "model.h"
 
 #if HALF
@@ -25,6 +29,9 @@ kernel void hc(device float *h [[buffer(0)]],
 #endif
 #if NORM
                const device float *w [[buffer(3)]], device HN4 *hn [[buffer(4)]],
+#endif
+#if LANE
+               device float4 *hnl [[buffer(7)]],
 #endif
                uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -70,10 +77,18 @@ kernel void hc(device float *h [[buffer(0)]],
     const float scale = rsqrt(total / DIM + EPS);
     const device float4 *ws = (const device float4 *)(w + s * DIM);
     device HN4 *hns = hn + (size_t(m) * HC + s) * VECS;
+#if LANE
+    device float4 *hnls = hnl + size_t(m) * HC * VECS;
+#endif
     for (uint k = 0; k < PER_THREAD; k++) {
         const uint i = k * THREADS + tid;
         if (i >= VECS) break;
-        hns[i] = HN4(reg[k] * (scale * ws[i]));
+        const HN4 v = HN4(reg[k] * (scale * ws[i]));
+        hns[i] = v;
+#if LANE
+        const uint g = s * VECS + i;
+        hnls[(g & ~255u) + (g & 7) * 32 + ((g >> 3) & 31)] = v;
+#endif
     }
 #endif
 }

@@ -474,6 +474,8 @@ const Program = enum(usize) {
 const Scratch = struct {
     h: Buf,
     hn: Buf,
+    /// hn in lane order, `max_rows` rows: what hc_*_down_inject reads in the row family on M5 (`Builder.hcRead`).
+    hnl: Buf,
     x: Buf,
     y: Buf,
     low: Buf,
@@ -741,6 +743,7 @@ pub const Model = struct {
         md.scratch = .{
             .h = try f(d, r * streams),
             .hn = try f(d, r * streams),
+            .hnl = try f(d, max_rows * streams),
             .x = try f(d, r * hp.dim),
             .y = try f(d, r * hp.dim),
             .low = try f(d, r * (hp.low + hp.hc)),
@@ -887,7 +890,7 @@ pub const Model = struct {
 
         /// out = act(x wt^T): `o` carries what the kernel needs beyond the weight's own shape. `per`: rows a token,
         /// side by side in x and in out.
-        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1 }) !void {
+        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, lane: bool = false }) !void {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
@@ -910,6 +913,7 @@ pub const Model = struct {
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
                 .pair = o.pair != null,
+                .lane = o.lane,
             };
             const x_bind = try b.activations(&mat, x);
             const quantized = b.quant;
@@ -1023,9 +1027,12 @@ pub const Model = struct {
             const md = b.md;
             const hp = md.hp;
             const s = &md.scratch;
-            try b.streams(add_y, try b.param(3, norm));
             const dn = try b.w(down);
-            try b.linear(dn, s.hn, s.low, .{ .act = .hc });
+            // In lane order where the matvec takes it: its split-K walk loads every value of a row in every
+            // threadgroup, 16 bytes from each of 32 cache lines in row order (8 rows: 18.3 -> 15.7 ms a forward).
+            const lane = b.m <= max_rows and md.ker.takesLane(.{ .ty = dn.ty, .k = dn.k, .n = dn.rows, .m = b.m });
+            try b.streams(add_y, .{ .w = try b.param(3, norm), .lane = lane });
+            try b.linear(dn, if (lane) s.hnl else s.hn, s.low, .{ .act = .hc, .lane = lane });
             const u = try b.w(up);
             if (b.m > max_rows) {
                 try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
@@ -1041,14 +1048,15 @@ pub const Model = struct {
             });
         }
 
-        /// kernels/hc.metal: h += y by the injection weights, and / or hn = h normed.
-        fn streams(b: *Builder, add_y: bool, norm: ?Bind) !void {
+        /// kernels/hc.metal: h += y by the injection weights, and / or hn = h normed by `norm.w`, `norm.lane` also
+        /// in lane order (kernels/matvec.h MV_LANE).
+        fn streams(b: *Builder, add_y: bool, norm: ?struct { w: Bind, lane: bool }) !void {
             const hp = b.md.hp;
             const s = &b.md.scratch;
             const moe_y = b.moe_y;
             std.debug.assert(add_y or !moe_y);
             b.moe_y = false;
-            var binds: [7]Bind = undefined;
+            var binds: [8]Bind = undefined;
             var nb: usize = 1;
             binds[0] = fx(0, b.h orelse s.h);
             if (add_y) {
@@ -1061,16 +1069,21 @@ pub const Model = struct {
                 binds[nb + 1] = fx(6, s.shared_gate);
                 nb += 2;
             }
+            const lane = if (norm) |nw| nw.lane else false;
             if (norm) |nw| {
-                binds[nb] = nw;
+                binds[nb] = nw.w;
                 binds[nb + 1] = fx(4, s.hn);
                 nb += 2;
+            }
+            if (lane) {
+                binds[nb] = fx(7, s.hnl);
+                nb += 1;
             }
             const threads: usize = if (b.m > max_rows) 128 else @min(wide, hp.dim / 4);
             try b.kernel("hc", &.{
                 mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
                 mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
-                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks),
+                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks), mac("LANE", @intFromBool(lane)),
             }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
